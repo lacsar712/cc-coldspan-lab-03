@@ -2,9 +2,37 @@
 """冷链跨段 · 到件收货服务。"""
 from __future__ import annotations
 
-from typing import Any
+import threading
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from db import audit, connect, now_iso
+
+# 箱号争用闸：同箱写操作串行化，交班两人前后脚点贯验时不叠正式行。
+# 仅做并发互斥，不承载贯验业务规则（规则归 survey_svc 联检）。
+_BOX_LOCKS: dict[str, threading.RLock] = {}
+_BOX_LOCKS_GUARD = threading.Lock()
+
+
+def box_lock(box_code: str) -> threading.RLock:
+    key = str(box_code or "").strip()
+    with _BOX_LOCKS_GUARD:
+        lock = _BOX_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _BOX_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def hold_box_lock(box_code: str) -> Iterator[None]:
+    """同箱号临界区：并发双请求在此排队，禁止叠第二行正式贯验。"""
+    lock = box_lock(box_code)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _row(r: Any) -> dict[str, Any]:

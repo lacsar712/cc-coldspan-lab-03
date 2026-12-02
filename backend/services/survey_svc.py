@@ -23,6 +23,10 @@ def get_item(item_id: int) -> dict[str, Any] | None:
         return _row(r) if r else None
 
 
+def _is_formal(data: dict[str, Any]) -> bool:
+    return str(data.get("kit_light") or "") == "齐套" and str(data.get("status") or "") == "已贯验"
+
+
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
     data.setdefault("kit_light", '未齐')
@@ -35,19 +39,39 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("kit_light不能为空")
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
+    from services import linkage
+    from services.intake_svc import hold_box_lock
     from services.policy import validate_kit_light, validate_status
 
     validate_kit_light(str(data["kit_light"]))
     validate_status("handoff_survey", str(data["status"]))
-    data["actor"] = actor
-    data["created_at"] = now_iso()
-    data["updated_at"] = now_iso()
-    cols = ['survey_no', 'box_code', 'kit_light', 'status', 'actor', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    with connect() as conn:
-        cur = conn.execute("INSERT INTO handoff_survey (survey_no, box_code, kit_light, status, actor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", values)
-        conn.commit()
-        item_id = int(cur.lastrowid)
+
+    box_code = str(data["box_code"])
+    # 同箱临界区：并发双请求排队，箱锁空着也不许叠第二行正式贯验。
+    with hold_box_lock(box_code):
+        # 未关闸印：以冷链快照（excursion 真实开关）为准，未关超温顺手拒回刷，
+        # 不改事件、不写正式集合，杜绝“事件册与齐套灯账实分裂”。
+        open_excursions = linkage.open_excursions(box_code)
+        if open_excursions:
+            peaks = "、".join(f"{r.get('peak_c')}℃" for r in open_excursions)
+            raise ValueError(
+                f"箱 {box_code} 超温未关（峰值 {peaks}），禁止交班贯验双绿；"
+                "先关事件再提交，正式贯验不予写入"
+            )
+        if _is_formal(data) and _formal_survey_exists(box_code):
+            raise ValueError(
+                f"箱 {box_code} 已存在正式贯验行，同一箱不得出现第二行正式贯验"
+            )
+
+        data["actor"] = actor
+        data["created_at"] = now_iso()
+        data["updated_at"] = now_iso()
+        cols = ['survey_no', 'box_code', 'kit_light', 'status', 'actor', 'created_at', 'updated_at']
+        values = [data.get(c) for c in cols]
+        with connect() as conn:
+            cur = conn.execute("INSERT INTO handoff_survey (survey_no, box_code, kit_light, status, actor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+            conn.commit()
+            item_id = int(cur.lastrowid)
     audit("handoff_survey", item_id, "create", "交班贯验写入", actor)
     item = get_item(item_id)
     if not item:
@@ -55,17 +79,49 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     return item
 
 
+def _formal_survey_exists(box_code: str) -> bool:
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT id FROM handoff_survey "
+            "WHERE box_code=? AND kit_light=? AND status=? LIMIT 1",
+            (box_code, "齐套", "已贯验"),
+        ).fetchone()
+    return r is not None
+
+
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
+    from services import linkage
+    from services.intake_svc import hold_box_lock
     from services.policy import transition_note, validate_status
     validate_status("handoff_survey", status)
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute("UPDATE handoff_survey SET status=?, updated_at=? WHERE id=?", (status, now_iso(), item_id))
-        conn.commit()
+
+    box_code = str(old.get("box_code") or "")
+    with hold_box_lock(box_code):
+        # 改状态翻向正式贯验同样过未关闸与唯一闸，禁止借状态改写字正式行。
+        if str(status) == "已贯验":
+            open_excursions = linkage.open_excursions(box_code)
+            if open_excursions:
+                peaks = "、".join(f"{r.get('peak_c')}℃" for r in open_excursions)
+                raise ValueError(
+                    f"箱 {box_code} 超温未关（峰值 {peaks}），禁止交班贯验双绿；"
+                    "先关事件再改写状态"
+                )
+            if (
+                str(old.get("status")) != "已贯验"
+                and str(old.get("kit_light") or "") == "齐套"
+                and _formal_survey_exists(box_code)
+            ):
+                raise ValueError(
+                    f"箱 {box_code} 已存在正式贯验行，同一箱不得出现第二行正式贯验"
+                )
+        with connect() as conn:
+            conn.execute("UPDATE handoff_survey SET status=?, updated_at=? WHERE id=?", (status, now_iso(), item_id))
+            conn.commit()
     audit("handoff_survey", item_id, "status", transition_note("handoff_survey", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:

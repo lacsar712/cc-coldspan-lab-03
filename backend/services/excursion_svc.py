@@ -120,6 +120,33 @@ def list_open_risks() -> list[str]:
     return risks[:50]
 
 
+def kit_reconciliation_lamp(box_code: str) -> dict[str, Any]:
+    """齐套对账灯：以 excursion 真实开关为准，未关超温一律打红。
+
+    只读联检，不写 handoff_survey；贯验册里即便被塞进“齐套”影行，
+    未关事件存在时本灯仍为红，杜绝影标齐套造成账实分裂。
+    """
+    from services import linkage
+
+    open_rows = linkage.open_excursions(box_code)
+    reasons: list[str] = []
+    if open_rows:
+        peaks = "、".join(f"{r.get('peak_c')}℃" for r in open_rows)
+        reasons.append(f"超温未关，禁止交班贯验双绿（峰值 {peaks}）")
+    # 其余联检拒因一并带上，保证灯态与冷链快照同源
+    for reason in linkage.explain_blockers(box_code):
+        if reason not in reasons:
+            reasons.append(reason)
+    return {
+        "box_code": box_code,
+        "green": not open_rows and not linkage.has_open_excursion(box_code),
+        "open_excursion": bool(open_rows),
+        "open_events": open_rows,
+        "reasons": reasons,
+        "note": "齐套对账灯只认真实事件开关，不认贯验册影子齐套。",
+    }
+
+
 def describe_for_page() -> dict[str, Any]:
     return {
         "service": "excursion_svc.py",
